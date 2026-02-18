@@ -17,6 +17,7 @@ def _run_worker(stop_event: threading.Event):
 
     logger.info("🤖 Worker thread started")
     while not stop_event.is_set():
+        job = None
         try:
             job = queue_service.get_job()
             if job is None:
@@ -37,7 +38,11 @@ def _run_worker(stop_event: threading.Event):
                 result = {"raw_image_id": job.raw_image_id, "status": "error", "reason": "processing_failed"}
                 logger.error(f"Processing error for {job.raw_image_id}: {e}", exc_info=True)
 
-            nodejs_service.send_result(result)
+            sent = nodejs_service.send_result(result)
+            if sent:
+                queue_service.ack_job(job)
+            else:
+                logger.warning(f"Result not sent for {job.raw_image_id} — job stays in :processing for recovery")
         except Exception as e:
             logger.error(f"Worker loop error: {e}", exc_info=True)
 
@@ -50,6 +55,9 @@ async def lifespan(app: FastAPI):
     logger.info(f"Node.js API: {settings.NODEJS_API_URL}")
 
     try:
+        recovered = queue_service.recover_processing_jobs()
+        if recovered:
+            logger.info(f"♻️  Re-queued {recovered} jobs from previous crash")
         queue_len = queue_service.get_queue_length()
         logger.info(f"Redis connected. Queue length: {queue_len}")
         logger.info(f"S3 Service initialized for bucket: {s3_service.bucket_name}")
