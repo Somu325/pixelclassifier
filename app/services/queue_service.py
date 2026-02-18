@@ -6,6 +6,7 @@ from app.utils.logger import logger
 from app.models.schemas import ImageProcessJob
 
 QUEUE_NAME = "image_processing_queue"
+PROCESSING_QUEUE = "image_processing_queue:processing"
 
 class QueueService:
     def __init__(self):
@@ -20,18 +21,15 @@ class QueueService:
 
     def get_job(self) -> Optional[ImageProcessJob]:
         """
-        Pop item from right of queue (FIFO since pushed to left).
-        Blocking with 1s timeout.
+        Atomically move a job from the main queue to the processing queue (BRPOPLPUSH).
+        Job stays in :processing until ack_job() is called, so restarts can recover it.
         """
         try:
-            # brpop returns tuple (queue_name, value) or None
-            result = self.client.brpop(QUEUE_NAME, timeout=1)
-            
-            if not result:
+            raw_data = self.client.brpoplpush(QUEUE_NAME, PROCESSING_QUEUE, timeout=1)
+
+            if not raw_data:
                 return None
-            
-            _, raw_data = result
-            
+
             try:
                 job_dict = json.loads(raw_data)
                 job = ImageProcessJob(**job_dict)
@@ -39,17 +37,42 @@ class QueueService:
                 return job
             except json.JSONDecodeError as e:
                 logger.error(f"Failed to parse job JSON: {e}")
+                self.client.lrem(PROCESSING_QUEUE, 1, raw_data)
                 return None
             except Exception as e:
                 logger.error(f"Validation error for job: {e}")
+                self.client.lrem(PROCESSING_QUEUE, 1, raw_data)
                 return None
-                
+
         except redis.RedisError as e:
             logger.error(f"Redis error in get_job: {e}")
             return None
         except Exception as e:
             logger.error(f"Unexpected error in get_job: {e}")
             return None
+
+    def ack_job(self, job: ImageProcessJob) -> None:
+        """Remove a successfully processed job from the processing queue."""
+        try:
+            self.client.lrem(PROCESSING_QUEUE, 1, job.model_dump_json())
+        except Exception as e:
+            logger.error(f"Failed to ack job {job.raw_image_id}: {e}")
+
+    def recover_processing_jobs(self) -> int:
+        """On startup, re-queue any jobs stranded in :processing from a previous crash."""
+        try:
+            count = 0
+            while True:
+                raw_data = self.client.rpoplpush(PROCESSING_QUEUE, QUEUE_NAME)
+                if raw_data is None:
+                    break
+                count += 1
+            if count:
+                logger.warning(f"Recovered {count} stranded jobs from processing queue")
+            return count
+        except Exception as e:
+            logger.error(f"Failed to recover processing jobs: {e}")
+            return 0
 
     def push_job(self, job: ImageProcessJob) -> bool:
         try:
